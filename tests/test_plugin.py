@@ -63,6 +63,7 @@ class FakeQBit:
                     "content_path": "/downloads/music/Album",
                     "category": form["category"],
                     "tags": form["tags"],
+                    "completion_on": 0,
                 }
             return Response(200, {}, self.add_result.encode(), url)
         if path == "torrents/info":
@@ -175,7 +176,7 @@ async def test_status_downloading_then_completed(plugin, qbit):
         2,
         1,
     )
-    qbit.torrents[HASH].update(state="stalledUP", progress=1.0)
+    qbit.torrents[HASH].update(state="stalledUP", progress=1.0, completion_on=1)
     qbit.files[HASH][1]["progress"] = 1.0
     status = await plugin.get_status(handle)
     assert status.status == "completed"
@@ -207,7 +208,7 @@ async def test_materialization_maps_remote_path(plugin, qbit, tmp_path):
         {"name": "Album/02.flac", "progress": 1.0, "priority": 1},
     ]
     assert (await plugin.inspect_materialization(handle)).state == "active"
-    qbit.torrents[HASH].update(state="stalledUP", progress=1.0)
+    qbit.torrents[HASH].update(state="stalledUP", progress=1.0, completion_on=1)
     result = await plugin.inspect_materialization(handle)
     assert result.state == "completed"
     assert result.file_paths == [str(album / "01.flac"), str(album / "02.flac")]
@@ -215,10 +216,23 @@ async def test_materialization_maps_remote_path(plugin, qbit, tmp_path):
     assert result.mount_healthy
 
 
+async def test_completed_torrent_waits_before_reporting(plugin, qbit):
+    handle = await plugin.enqueue(_request())
+    qbit.files[HASH] = [{"name": "Album/01.flac", "progress": 1.0, "priority": 1}]
+    qbit.torrents[HASH].update(state="stalledUP", progress=1.0, completion_on=10**12)
+    status = await plugin.get_status(handle)
+    assert status.status == "downloading"
+    assert (await plugin.inspect_materialization(handle)).state == "active"
+    qbit.torrents[HASH]["completion_on"] = 1
+    status = await plugin.get_status(handle)
+    assert status.status == "completed"
+    assert (await plugin.inspect_materialization(handle)).state == "completed"
+
+
 async def test_materialization_unhealthy_mount(plugin, qbit):
     handle = await plugin.enqueue(_request())
     qbit.files[HASH] = [{"name": "Album/01.flac", "progress": 1.0, "priority": 1}]
-    qbit.torrents[HASH].update(state="stalledUP", progress=1.0)
+    qbit.torrents[HASH].update(state="stalledUP", progress=1.0, completion_on=1)
     result = await plugin.inspect_materialization(handle)
     assert result.file_paths == [] and not result.mount_healthy
 

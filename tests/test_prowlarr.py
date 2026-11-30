@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from droppedneedle_plugin import Response, ScoringHelper
-from plugin import QBittorrent, quality_tier
+from plugin import QBittorrent, is_hires, quality_tier
 
 RELEASES = [
     {"title": "Artist - Album (2020) [FLAC]", "size": 300, "seeders": 10, "protocol": "torrent",
@@ -68,6 +68,33 @@ async def test_min_seeders_and_categories_settings():
     assert calls[0][1]["params"]["categories"] == ["3000", "3040"]
 
 
+HIRES_RELEASES = [
+    {"title": "Artist - Album (2020) [FLAC]", "size": 300, "seeders": 10, "protocol": "torrent",
+     "magnetUrl": "magnet:?xt=urn:btih:" + "a" * 40},
+    {"title": "Artist - Album (2020) [FLAC 24-96]", "size": 500, "seeders": 10, "protocol": "torrent",
+     "magnetUrl": "magnet:?xt=urn:btih:" + "b" * 40},
+]
+
+
+async def _hires_handler(url, kw):
+    return Response(200, {}, json.dumps(HIRES_RELEASES).encode(), url)
+
+
+async def test_hires_releases_are_allowed_by_default():
+    plugin, _ = make(handler=_hires_handler)
+    results = await plugin.search_album("Artist", "Album")
+    assert [r.plugin.title for r in results] == [
+        "Artist - Album (2020) [FLAC]",
+        "Artist - Album (2020) [FLAC 24-96]",
+    ]
+
+
+async def test_allow_hires_false_skips_hires_releases():
+    plugin, _ = make({"allow_hires": "false"}, handler=_hires_handler)
+    results = await plugin.search_album("Artist", "Album")
+    assert [r.plugin.title for r in results] == ["Artist - Album (2020) [FLAC]"]
+
+
 async def test_unconfigured_returns_nothing():
     plugin, calls = make({"prowlarr_api_key": ""})
     assert await plugin.search_album("Artist", "Album") == []
@@ -81,11 +108,15 @@ async def test_errors_and_timeouts_return_empty():
     async def bad(url, kw):
         return Response(401, {}, b"", url)
 
+    async def broken(url, kw):
+        return Response(200, {"content-type": "text/html"}, b"\n<!doctype html><p>bad</p>", url)
+
     async def slow(url, kw):
         await asyncio.sleep(1)
 
     assert await make(handler=boom)[0].search_album("A", "B") == []
     assert await make(handler=bad)[0].search_album("A", "B") == []
+    assert await make(handler=broken)[0].search_album("A", "B") == []
     assert await make(handler=slow)[0].search_album("A", "B", timeout=0.05) == []
 
 
@@ -100,6 +131,23 @@ async def test_search_track_is_empty():
 )
 def test_quality_tier(title, tier):
     assert quality_tier(title) == tier
+
+
+@pytest.mark.parametrize(
+    "title,hires",
+    [
+        ("A - B [FLAC 24-96]", True),
+        ("A - B [24-96 FLAC]", True),
+        ("A - B FLAC 24bit", True),
+        ("A - B [24 bit / 192 kHz]", True),
+        ("A - B Hi-Res FLAC", True),
+        ("A - B [FLAC]", False),
+        ("A - B [FLAC 16-44.1]", False),
+        ("A - B 24 Hours", False),
+    ],
+)
+def test_is_hires(title, hires):
+    assert is_hires(title) is hires
 
 
 async def test_null_seeders_are_kept():

@@ -7,8 +7,9 @@ so DroppedNeedle's own quality settings and import pipeline apply on top.
 Download: sends the torrent or magnet link an indexer supplies (``EnqueueRequest.payload``)
 to qBittorrent's Web API v2, always setting the configured category (default
 ``music``). Torrents are identified by a per-task tag, so the plugin keeps no
-state and survives restarts. Folder mode: the finished files are discovered
-from qBittorrent when the torrent completes.
+per-download state and survives restarts (it only caches Prowlarr's fresh
+download links so a picked release can still be grabbed later). Folder mode:
+the finished files are discovered from qBittorrent when the torrent completes.
 """
 
 import asyncio
@@ -19,7 +20,7 @@ import re
 import unicodedata
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from droppedneedle_plugin import (
     DownloadFailure,
@@ -36,6 +37,8 @@ from droppedneedle_plugin import (
 DEFAULT_CATEGORY = "music"
 SOURCE = "plugin:qbittorrent"
 APPEAR_TIMEOUT = 15.0
+COMPLETION_DELAY = 10.0  # hold finished torrents briefly before reporting completion
+MAX_TORRENT_BYTES = 8 * 1024 * 1024  # .torrent files are tiny; don't read an arbitrary large file
 
 # qBittorrent states (v4 and v5 names) grouped by what they mean to us.
 _FAILED_LOCAL = {"missingFiles"}
@@ -53,6 +56,15 @@ _TIERS = (
     ("mp3_256", re.compile(r"\bv0\b|\b256\b", re.I)),
     ("mp3_192", re.compile(r"\bv2\b|\b192\b", re.I)),
     ("low", re.compile(r"\b(128|96|64)\b", re.I)),
+)
+
+# DroppedNeedle's plugin tier only says "lossless"; it cannot express bit depth
+# or read a recipe from a release title. Catch the common hi-res labels here so
+# a 16-bit-only quality list is not handed "FLAC 24-96" as plain lossless.
+_HIRES = re.compile(
+    r"(?:\b24\s*[-_./,]?\s*(?:bits?\b|(?:44[.,]?1|48|88[.,]?2|96|176[.,]?4|192|352[.,]?8|384)(?:\s*(?:khz|k))?\b)"
+    r"|\bhi[\s._-]?res\b)",
+    re.I,
 )
 
 
@@ -95,15 +107,31 @@ def score_release(artist: str, album: str, title: str, year: int | None = None) 
 
 
 REF_PREFIX = "prowlarr:"
+REF_CACHE_KEY = "prowlarr-ref-links"
+REF_CACHE_MAX = 500  # keep the last few hundred release links, not an unbounded map
 
 
 def encode_ref(release: dict) -> str:
     """A payload that is the same on every search. Prowlarr's own download URLs
     are not (each carries a fresh encrypted token), and DroppedNeedle re-finds
     a picked release by its payload."""
-    ref = {"g": release.get("guid") or "", "i": release.get("indexerId"), "t": release.get("title") or ""}
+    # The extra ids make a picked release findable again even when Prowlarr's
+    # guid changes or a fresh search words the title differently.
+    ref = {
+        "g": str(release.get("guid") or ""),
+        "i": release.get("indexerId"),
+        "t": str(release.get("title") or ""),
+        "r": str(release.get("releaseHash") or ""),
+        "h": str(release.get("infoHash") or "").lower(),
+        "s": _as_int(release.get("size")),
+    }
     raw = json.dumps(ref, separators=(",", ":"), sort_keys=True).encode()
     return REF_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _ref_key(payload: str) -> str:
+    """Short, stable key for a ref payload in the plugin's state cache."""
+    return hashlib.sha256((payload or "").encode()).hexdigest()[:32]
 
 
 def decode_ref(payload: str) -> dict:
@@ -177,8 +205,20 @@ def quality_tier(title: str) -> str:
     return ""
 
 
+def is_hires(title: str) -> bool:
+    """Whether a release title says 24-bit / hi-res (e.g. 'FLAC 24-96')."""
+    return bool(_HIRES.search(title or ""))
+
+
 def _text(value) -> str:
     return (value or "").strip() if isinstance(value, str) else ""
+
+
+def _as_int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 class QBittorrent:
@@ -215,6 +255,12 @@ class QBittorrent:
             return max(0, int(self._setting("min_seeders") or 1))
         except ValueError:
             return 1
+
+    def _allow_hires(self) -> bool:
+        value = self._setting("allow_hires").casefold()
+        if not value:
+            return True
+        return value not in {"0", "false", "no", "off"}
 
     # -- HTTP -----------------------------------------------------------
 
@@ -401,7 +447,15 @@ class QBittorrent:
             raise RuntimeError("Prowlarr rejected the API key")
         if response.status_code != 200:
             raise RuntimeError(f"Prowlarr answered HTTP {response.status_code}")
-        found = response.json()
+        body = response.text.strip()
+        if not body:
+            return []
+        try:
+            found = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Prowlarr returned invalid JSON (HTTP {response.status_code}): {body[:120]!r}"
+            ) from exc
         return found if isinstance(found, list) else []
 
     async def _search_variants(self, queries: list[str], categories: list[str], timeout: float) -> list[dict]:
@@ -459,8 +513,10 @@ class QBittorrent:
             return []
 
         min_seeders = self._min_seeders()
+        allow_hires = self._allow_hires()
         scored = []
-        skipped = {"usenet": 0, "no link": 0, "seeders": 0}
+        ref_links = {}  # stable ref payload -> Prowlarr's fresh download link
+        skipped = {"usenet": 0, "no link": 0, "seeders": 0, "hi-res": 0}
         for release in releases:
             if str(release.get("protocol") or "torrent").lower() != "torrent":
                 skipped["usenet"] += 1
@@ -470,12 +526,17 @@ class QBittorrent:
                 skipped["no link"] += 1
                 continue
             link = magnet or encode_ref(release)
+            if link.startswith(REF_PREFIX):
+                ref_links[link] = release.get("downloadUrl") or ""
             # Some indexers report no seeder count at all: keep those (unknown, not zero).
             seeders = release.get("seeders")
             if seeders is not None and int(seeders) < min_seeders:
                 skipped["seeders"] += 1
                 continue
             title = str(release.get("title") or "")
+            if not allow_hires and is_hires(title):
+                skipped["hi-res"] += 1
+                continue
             score = score_release(artist, album, title, year)
             scored.append(
                 (
@@ -491,6 +552,7 @@ class QBittorrent:
                 )
             )
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        await self._cache_ref_links(ref_links)
         self.ctx.logger.info(
             "Prowlarr: %d release(s) -> %d usable for %r (skipped: %s); best: %s",
             len(releases), len(scored), f"{artist} - {album}", skipped,
@@ -511,34 +573,83 @@ class QBittorrent:
 
     # -- download client ------------------------------------------------
 
-    async def _resolve_ref(self, payload: str) -> tuple[str, bytes | None]:
-        """Turn a Prowlarr reference into (magnet, None) or ("", .torrent bytes)."""
+    def _local_torrent_path(self, payload: str) -> Path | None:
+        """A local .torrent file named by the payload, else None.
+
+        Accepts absolute/relative paths (relative to the plugin's data dir)
+        and ``file://`` URLs.
+        """
+        value = (payload or "").strip()
+        if "://" in value and not value.lower().startswith("file://"):
+            return None  # a URL, not a local path (even if it ends in .torrent)
+        if value.lower().startswith("file://"):
+            parsed = urlsplit(value)
+            if parsed.netloc not in ("", "localhost"):
+                return None
+            value = unquote(parsed.path)
+        if not value or not value.lower().endswith(".torrent"):
+            return None
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else Path(getattr(self.ctx, "data_dir", ".") or ".") / path
+
+    @staticmethod
+    async def _read_local_torrent(path: Path) -> bytes:
+        def read() -> bytes:
+            if not path.is_file():
+                raise DownloadFailure(f"torrent file not found: {path}", fault="local")
+            if path.stat().st_size > MAX_TORRENT_BYTES:
+                raise DownloadFailure(f"torrent file is too large: {path}", fault="source")
+            return path.read_bytes()
+
         try:
-            ref = decode_ref(payload)
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise DownloadFailure("unreadable Prowlarr reference in the result payload", fault="source") from exc
-        if not self._prowlarr_url():
-            raise DownloadFailure("Prowlarr is not configured", fault="local")
+            torrent = await asyncio.to_thread(read)
+        except OSError as exc:
+            raise DownloadFailure(f"could not read torrent file {path}: {exc}", fault="local") from exc
+        if not torrent_info_hash(torrent):
+            raise DownloadFailure(f"not a valid .torrent file: {path}", fault="source")
+        return torrent
+
+    async def _cache_ref_links(self, links: dict[str, str]) -> None:
+        """Remember Prowlarr's fresh download links by stable ref payload.
+
+        The link token changes on every search, so it cannot go in the payload;
+        keeping it here lets us grab the release later even if a new search no
+        longer lists it. A cache problem only removes this shortcut.
+        """
+        links = {payload: url for payload, url in links.items() if url}
+        getter, setter = getattr(self.ctx, "state_get", None), getattr(self.ctx, "state_set", None)
+        if not links or not callable(getter) or not callable(setter):
+            return
         try:
-            releases = await self._prowlarr_search(ref.get("t") or "", [], 30.0)
+            raw = await getter(REF_CACHE_KEY)
+            cache = json.loads(raw) if raw else {}
+            if not isinstance(cache, dict):
+                cache = {}
+            cache.update({_ref_key(payload): url for payload, url in links.items()})
+            if len(cache) > REF_CACHE_MAX:
+                for key in list(cache)[:-REF_CACHE_MAX]:
+                    del cache[key]
+            await setter(REF_CACHE_KEY, json.dumps(cache, separators=(",", ":")))
+        except Exception as exc:  # noqa: BLE001 - a cache is only an optimization
+            self.ctx.logger.warning("could not remember Prowlarr download links: %s", exc)
+
+    async def _cached_ref_link(self, payload: str) -> str:
+        getter = getattr(self.ctx, "state_get", None)
+        if not callable(getter):
+            return ""
+        try:
+            raw = await getter(REF_CACHE_KEY)
+            cache = json.loads(raw) if raw else {}
+            url = cache.get(_ref_key(payload)) if isinstance(cache, dict) else ""
+            return url if isinstance(url, str) else ""
         except Exception as exc:  # noqa: BLE001
-            raise DownloadFailure(f"Prowlarr lookup failed: {exc}", fault="local") from exc
-        match = next(
-            (r for r in releases if (ref.get("g") and r.get("guid") == ref["g"])),
-            None,
-        ) or next(
-            (r for r in releases if r.get("title") == ref.get("t") and r.get("indexerId") == ref.get("i")),
-            None,
-        )
-        if match is None:
-            raise DownloadFailure("Prowlarr no longer lists this release", fault="source")
-        if match.get("magnetUrl"):
-            return match["magnetUrl"], None
+            self.ctx.logger.warning("could not read remembered Prowlarr links: %s", exc)
+            return ""
+
+    async def _fetch_torrent(self, url: str) -> bytes:
         try:
             response = await self.ctx.http.get(
-                match["downloadUrl"],
-                headers={"X-Api-Key": self._setting("prowlarr_api_key")},
-                timeout=60.0,
+                url, headers={"X-Api-Key": self._setting("prowlarr_api_key")}, timeout=60.0
             )
         except OSError as exc:
             # A redirect to a magnet: link cannot be followed by urllib.
@@ -547,22 +658,94 @@ class QBittorrent:
             raise DownloadFailure(
                 f"Prowlarr did not return a torrent file (HTTP {response.status_code})", fault="source"
             )
-        return "", response.content
+        return response.content
+
+    @staticmethod
+    def _match_ref(ref: dict, releases: list[dict]) -> dict | None:
+        """Best release matching a stored ref, or None when nothing is close."""
+        guid = str(ref.get("g") or "")
+        release_hash = str(ref.get("r") or "")
+        info_hash = str(ref.get("h") or "").lower()
+        indexer = str(ref.get("i") or "")
+        size = _as_int(ref.get("s"))
+        wanted = _words(ref.get("t") or "")
+        best, best_score = None, 0.0
+        for release in releases:
+            same_guid = bool(guid) and guid == str(release.get("guid") or "")
+            same_hash = bool(release_hash) and release_hash == str(release.get("releaseHash") or "")
+            same_info = bool(info_hash) and info_hash == str(release.get("infoHash") or "").lower()
+            found = _words(release.get("title") or "")
+            title_hit = bool(wanted and found and len(wanted & found) / len(wanted) >= 0.8)
+            same_indexer = bool(indexer) and indexer == str(release.get("indexerId") or "")
+            same_size = bool(size) and _as_int(release.get("size")) == size
+            # An id/hash match is decisive; a title match needs a second hint so
+            # same-indexer/same-size releases cannot be mistaken for this one.
+            exact_title = bool(wanted) and found == wanted
+            if not (same_guid or same_hash or same_info or exact_title or (title_hit and (same_indexer or same_size))):
+                continue
+            score = sum((same_guid, same_hash, same_info, title_hit, same_indexer, same_size))
+            if score > best_score:
+                best, best_score = release, score
+        return best
+
+    async def _resolve_ref(self, payload: str) -> tuple[str, bytes | None]:
+        """Turn a Prowlarr reference into (magnet, None) or ("", .torrent bytes)."""
+        try:
+            ref = decode_ref(payload)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise DownloadFailure("unreadable Prowlarr reference in the result payload", fault="source") from exc
+        cached = await self._cached_ref_link(payload)
+        if cached:
+            try:
+                return "", await self._fetch_torrent(cached)
+            except DownloadFailure as exc:
+                self.ctx.logger.warning("remembered Prowlarr link failed (%s); searching again", exc)
+        if not self._prowlarr_url():
+            raise DownloadFailure("Prowlarr is not configured", fault="local")
+        # The original query was 'Artist Album', not the full release title; try
+        # both so a fresh search finds the same release again.
+        title = str(ref.get("t") or "")
+        queries = _query_variants("", title) or [title]
+        try:
+            async with asyncio.timeout(30.0):
+                releases = await self._search_variants(queries, [], 30.0)
+        except Exception as exc:  # noqa: BLE001
+            raise DownloadFailure(f"Prowlarr lookup failed: {exc}", fault="local") from exc
+        match = self._match_ref(ref, releases)
+        if match is None:
+            raise DownloadFailure(
+                "Prowlarr no longer lists this release and no remembered download link is available", fault="source"
+            )
+        if match.get("magnetUrl"):
+            return match["magnetUrl"], None
+        url = match.get("downloadUrl")
+        if not url:
+            raise DownloadFailure("Prowlarr returned this release without a download link", fault="source")
+        torrent = await self._fetch_torrent(url)
+        await self._cache_ref_links({payload: url})
+        return "", torrent
 
     async def enqueue(self, request: EnqueueRequest) -> TaskHandle:
         payload = (request.payload or "").strip()
         is_ref = payload.startswith(REF_PREFIX)
+        local_torrent = None if is_ref else self._local_torrent_path(payload)
         if not payload or not (
-            is_ref or payload.lower().startswith("magnet:") or urlsplit(payload).scheme in ("http", "https")
+            is_ref
+            or local_torrent is not None
+            or payload.lower().startswith("magnet:")
+            or urlsplit(payload).scheme in ("http", "https")
         ):
             raise DownloadFailure(
-                "qBittorrent needs a magnet link or .torrent URL in the result payload", fault="source"
+                "qBittorrent needs a magnet link, .torrent URL or .torrent file path in the result payload",
+                fault="source",
             )
         category = self._category()
         tag = self._tag(request.task_id)
         link, torrent = payload, None
         if is_ref:
             link, torrent = await self._resolve_ref(payload)
+        elif local_torrent is not None:
+            torrent = await self._read_local_torrent(local_torrent)
         await self._ensure_category(category)
 
         if torrent is not None:
@@ -613,6 +796,12 @@ class QBittorrent:
             raise DownloadFailure("qBittorrent reports the torrent is in an error state", fault="unknown")
 
         done = progress >= 1.0 and state not in _MOVING
+        completion_on = int(info.get("completion_on") or 0)
+        if done and completion_on > 0:
+            import time
+
+            if time.time() - completion_on < COMPLETION_DELAY:
+                done = False
         files = []
         try:
             files = await self._json("torrents/files", hash=info["hash"])
@@ -647,6 +836,12 @@ class QBittorrent:
             return DownloadMaterialization(state="failed")
         if float(info.get("progress", 0.0)) < 1.0 or state in _MOVING:
             return DownloadMaterialization(state="active")
+        completion_on = int(info.get("completion_on") or 0)
+        if completion_on > 0:
+            import time
+
+            if time.time() - completion_on < COMPLETION_DELAY:
+                return DownloadMaterialization(state="active")
 
         files = await self._json("torrents/files", hash=info["hash"])
         save_path = (info.get("save_path") or "").replace("\\", "/").rstrip("/")
