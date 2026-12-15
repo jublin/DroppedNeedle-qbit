@@ -241,6 +241,29 @@ async def test_abort_deletes_files(plugin, qbit):
     assert not await plugin.abort(handle)
 
 
+async def test_abort_keeps_a_finished_seeding_torrent(plugin, qbit):
+    """A finished torrent may be seeding: abort follows discard_action, never deletes files."""
+    handle = await plugin.enqueue(_request())
+    qbit.torrents[HASH].update(state="stalledUP", progress=1.0)
+    plugin.ctx.settings["discard_action"] = "keep"
+    assert await plugin.abort(handle)
+    assert HASH in qbit.torrents
+    assert not any(c[1] == "torrents/delete" for c in qbit.calls)
+    plugin.ctx.settings["discard_action"] = "remove"
+    assert await plugin.abort(handle)
+    assert next(c for c in qbit.calls if c[1] == "torrents/delete")[2]["deleteFiles"] == "false"
+
+
+async def test_discard_covers_every_torrent_of_a_retried_task(plugin, qbit):
+    handle = await plugin.enqueue(_request())
+    second = dict(qbit.torrents[HASH], hash="b" * 40)
+    qbit.torrents["b" * 40] = second
+    plugin.ctx.settings["discard_action"] = "remove"
+    assert await plugin.discard_client_artifacts(handle)
+    delete = next(c for c in qbit.calls if c[1] == "torrents/delete")[2]
+    assert sorted(delete["hashes"].split("|")) == sorted([HASH, "b" * 40])
+
+
 async def test_health(plugin, qbit, tmp_path):
     status = await plugin.health_check()
     assert (status.status, status.version) == ("ok", "v5.0.1")

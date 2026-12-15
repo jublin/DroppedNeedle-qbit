@@ -64,7 +64,7 @@ def _words(text: str, *, drop_stopwords: bool = False) -> set[str]:
     """Lowercase, accent-free, '&'='and', apostrophes dropped."""
     text = unicodedata.normalize("NFKD", text or "")
     text = "".join(c for c in text if not unicodedata.combining(c)).casefold()
-    text = text.replace("&", " and ").replace("'", "").replace("\u2019", "")
+    text = text.replace("&", " and ").replace("'", "").replace("\u2019", "").replace("\u00d7", "x")
     words = {w for w in re.split(r"[^0-9a-z\u0400-\uffff]+", text) if w}
     return words - _STOPWORDS if drop_stopwords and words - _STOPWORDS else words
 
@@ -97,11 +97,14 @@ def score_release(artist: str, album: str, title: str, year: int | None = None) 
 REF_PREFIX = "prowlarr:"
 
 
-def encode_ref(release: dict) -> str:
+def encode_ref(release: dict, queries: list[str] | None = None) -> str:
     """A payload that is the same on every search. Prowlarr's own download URLs
     are not (each carries a fresh encrypted token), and DroppedNeedle re-finds
-    a picked release by its payload."""
+    a picked release by its payload. ``queries`` are the searches that found it:
+    indexers rarely match a full release title, so enqueue repeats them."""
     ref = {"g": release.get("guid") or "", "i": release.get("indexerId"), "t": release.get("title") or ""}
+    if queries:
+        ref["q"] = list(queries)
     raw = json.dumps(ref, separators=(",", ":"), sort_keys=True).encode()
     return REF_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
@@ -159,7 +162,7 @@ def _multipart(fields: dict, file_field: str, filename: str, content: bytes) -> 
 def _query_variants(artist: str, album: str) -> list[str]:
     """Search strings, most specific first: 'artist album', then the album with
     edition tags / punctuation removed ('Album (Deluxe Edition)' -> 'Album')."""
-    cleaned = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", album)
+    cleaned = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", album).replace("×", "x")
     cleaned = re.sub(r"[^\w\s]", " ", cleaned)
     variants = []
     for album_part in (album, " ".join(cleaned.split())):
@@ -469,7 +472,7 @@ class QBittorrent:
             if not magnet and not release.get("downloadUrl"):
                 skipped["no link"] += 1
                 continue
-            link = magnet or encode_ref(release)
+            link = magnet or encode_ref(release, queries)
             # Some indexers report no seeder count at all: keep those (unknown, not zero).
             seeders = release.get("seeders")
             if seeders is not None and int(seeders) < min_seeders:
@@ -520,7 +523,10 @@ class QBittorrent:
         if not self._prowlarr_url():
             raise DownloadFailure("Prowlarr is not configured", fault="local")
         try:
-            releases = await self._prowlarr_search(ref.get("t") or "", [], 30.0)
+            # Repeat the searches that found the release (the full title, with its
+            # [format] tags, matches nothing on most indexers); old refs fall back to it.
+            queries = [q for q in (ref.get("q") or []) if q] or [ref.get("t") or ""]
+            releases = await self._search_variants(queries, [], 30.0)
         except Exception as exc:  # noqa: BLE001
             raise DownloadFailure(f"Prowlarr lookup failed: {exc}", fault="local") from exc
         match = next(
@@ -666,25 +672,43 @@ class QBittorrent:
             mount_healthy=bool(present) or not paths,
         )
 
-    async def _delete(self, handle: TaskHandle, delete_files: bool) -> bool:
-        info = await self._find(handle)
-        if info is None:
-            return False
+    async def _find_all(self, handle: TaskHandle) -> list[dict]:
+        """Every torrent tagged for this task (a retried task can own several)."""
+        tag = (handle.job_name or "").strip()
+        return await self._json("torrents/info", tag=tag) if tag else []
+
+    async def _delete(self, torrents: list[dict], delete_files: bool) -> bool:
+        if not torrents:
+            return True
         response = await self._request(
             "POST",
             "torrents/delete",
-            data={"hashes": info["hash"], "deleteFiles": "true" if delete_files else "false"},
+            data={
+                "hashes": "|".join(t["hash"] for t in torrents),
+                "deleteFiles": "true" if delete_files else "false",
+            },
         )
         return response.status_code == 200
 
+    async def _discard(self, torrents: list[dict]) -> bool:
+        action = self._setting("discard_action").lower() or "remove"
+        if action == "keep" or not torrents:
+            return True
+        return await self._delete(torrents, delete_files=action == "remove_with_files")
+
     async def abort(self, handle: TaskHandle) -> bool:
-        return await self._delete(handle, delete_files=True)
+        """Cancel a task. Partial downloads are deleted with their files; a
+        finished torrent may be seeding (and hardlinked elsewhere), so it gets
+        the configured discard action instead of losing its data."""
+        torrents = await self._find_all(handle)
+        if not torrents:
+            return False
+        finished = [t for t in torrents if float(t.get("progress") or 0) >= 1.0]
+        partial = [t for t in torrents if t not in finished]
+        return await self._delete(partial, delete_files=True) and await self._discard(finished)
 
     async def discard_client_artifacts(self, handle: TaskHandle) -> bool:
-        action = self._setting("discard_action").lower() or "remove"
-        if action == "keep":
-            return True
-        return await self._delete(handle, delete_files=action == "remove_with_files")
+        return await self._discard(await self._find_all(handle))
 
     async def diagnose_downloads_mount(self) -> MountDiagnosis:
         return MountDiagnosis(supported=False)
