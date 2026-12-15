@@ -672,25 +672,43 @@ class QBittorrent:
             mount_healthy=bool(present) or not paths,
         )
 
-    async def _delete(self, handle: TaskHandle, delete_files: bool) -> bool:
-        info = await self._find(handle)
-        if info is None:
-            return False
+    async def _find_all(self, handle: TaskHandle) -> list[dict]:
+        """Every torrent tagged for this task (a retried task can own several)."""
+        tag = (handle.job_name or "").strip()
+        return await self._json("torrents/info", tag=tag) if tag else []
+
+    async def _delete(self, torrents: list[dict], delete_files: bool) -> bool:
+        if not torrents:
+            return True
         response = await self._request(
             "POST",
             "torrents/delete",
-            data={"hashes": info["hash"], "deleteFiles": "true" if delete_files else "false"},
+            data={
+                "hashes": "|".join(t["hash"] for t in torrents),
+                "deleteFiles": "true" if delete_files else "false",
+            },
         )
         return response.status_code == 200
 
+    async def _discard(self, torrents: list[dict]) -> bool:
+        action = self._setting("discard_action").lower() or "remove"
+        if action == "keep" or not torrents:
+            return True
+        return await self._delete(torrents, delete_files=action == "remove_with_files")
+
     async def abort(self, handle: TaskHandle) -> bool:
-        return await self._delete(handle, delete_files=True)
+        """Cancel a task. Partial downloads are deleted with their files; a
+        finished torrent may be seeding (and hardlinked elsewhere), so it gets
+        the configured discard action instead of losing its data."""
+        torrents = await self._find_all(handle)
+        if not torrents:
+            return False
+        finished = [t for t in torrents if float(t.get("progress") or 0) >= 1.0]
+        partial = [t for t in torrents if t not in finished]
+        return await self._delete(partial, delete_files=True) and await self._discard(finished)
 
     async def discard_client_artifacts(self, handle: TaskHandle) -> bool:
-        action = self._setting("discard_action").lower() or "remove"
-        if action == "keep":
-            return True
-        return await self._delete(handle, delete_files=action == "remove_with_files")
+        return await self._discard(await self._find_all(handle))
 
     async def diagnose_downloads_mount(self) -> MountDiagnosis:
         return MountDiagnosis(supported=False)
