@@ -1,4 +1,6 @@
+import errno
 import logging
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
@@ -197,6 +199,7 @@ async def test_status_unknown_torrent_fails(plugin):
 
 async def test_materialization_maps_remote_path(plugin, qbit, tmp_path):
     plugin.ctx.settings["remote_path"] = "/downloads"
+    plugin.ctx.settings["import_mode"] = "direct"
     handle = await plugin.enqueue(_request())
     album = tmp_path / "music" / "Album"
     album.mkdir(parents=True)
@@ -277,3 +280,76 @@ async def test_wrong_api_key_is_local_failure(plugin, qbit):
     plugin.ctx.settings["api_key"] = "wrong"
     status = await plugin.health_check()
     assert status.status == "error" and "API key" in status.message
+
+
+def _completed_album(plugin, qbit, tmp_path, names=("01.flac", "02.flac")):
+    plugin.ctx.settings["remote_path"] = "/downloads"
+    album = tmp_path / "music" / "Album"
+    album.mkdir(parents=True)
+    for name in names:
+        (album / name).write_bytes(b"audio-" + name.encode())
+    qbit.files[HASH] = [{"name": f"Album/{n}", "progress": 1.0, "priority": 1} for n in names]
+    qbit.torrents[HASH].update(state="stalledUP", progress=1.0)
+    return album
+
+
+async def test_hardlink_mode_stages_links_and_keeps_originals(plugin, qbit, tmp_path):
+    handle = await plugin.enqueue(_request())
+    album = _completed_album(plugin, qbit, tmp_path)
+    result = await plugin.inspect_materialization(handle)
+    stage = tmp_path / ".droppedneedle-staging" / handle.job_name
+    assert result.file_paths == [str(stage / "Album/01.flac"), str(stage / "Album/02.flac")]
+    assert result.workspace_path == str(stage / "Album")
+    for name in ("01.flac", "02.flac"):
+        original, staged = album / name, stage / "Album" / name
+        assert os.path.samefile(original, staged)  # same inode: a hardlink
+        assert original.stat().st_nlink == 2
+
+
+async def test_staged_files_moved_away_are_not_relinked(plugin, qbit, tmp_path):
+    handle = await plugin.enqueue(_request())
+    _completed_album(plugin, qbit, tmp_path)
+    first = await plugin.inspect_materialization(handle)
+    library = tmp_path / "library"
+    library.mkdir()
+    for path in first.file_paths:  # what DroppedNeedle does on import
+        Path(path).rename(library / Path(path).name)
+    again = await plugin.inspect_materialization(handle)
+    assert again.file_paths == []
+    assert (library / "01.flac").stat().st_nlink == 2
+
+
+async def test_copy_mode_copies(plugin, qbit, tmp_path):
+    handle = await plugin.enqueue(_request())
+    album = _completed_album(plugin, qbit, tmp_path)
+    plugin.ctx.settings["import_mode"] = "copy"
+    result = await plugin.inspect_materialization(handle)
+    staged = Path(result.file_paths[0])
+    assert staged.read_bytes() == (album / "01.flac").read_bytes()
+    assert not os.path.samefile(staged, album / "01.flac")
+
+
+async def test_hardlink_falls_back_to_copy_across_disks(plugin, qbit, tmp_path, monkeypatch):
+    handle = await plugin.enqueue(_request())
+    album = _completed_album(plugin, qbit, tmp_path)
+
+    def cross_device(src, dst):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "link", cross_device)
+    result = await plugin.inspect_materialization(handle)
+    assert [Path(p).read_bytes() for p in result.file_paths] == [
+        (album / n).read_bytes() for n in ("01.flac", "02.flac")
+    ]
+
+
+async def test_discard_clears_stage_but_keeps_torrent(plugin, qbit, tmp_path):
+    handle = await plugin.enqueue(_request())
+    album = _completed_album(plugin, qbit, tmp_path)
+    await plugin.inspect_materialization(handle)
+    stage = tmp_path / ".droppedneedle-staging" / handle.job_name
+    assert stage.exists()
+    plugin.ctx.settings["discard_action"] = "keep"
+    assert await plugin.discard_client_artifacts(handle)
+    assert not stage.exists()
+    assert HASH in qbit.torrents and (album / "01.flac").stat().st_nlink == 1

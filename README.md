@@ -30,7 +30,22 @@ settings.
 | Category | Defaults to `music` |
 | Downloads directory | Where DroppedNeedle sees qBittorrent's completed files. Finished files must be inside it |
 | qBittorrent path | Only if qBittorrent sees that folder under a different path (e.g. `/downloads`) |
+| Import mode | `hardlink` (default), `copy` or `direct` — see below |
 | When a download is discarded | `keep`, `remove` (default, torrent only) or `remove_with_files` |
+
+### Import mode and seeding
+
+DroppedNeedle *moves* the files a download client hands it into the library.
+With `direct` that is the torrent's own data, so qBittorrent is left seeding
+files that are gone. The default, `hardlink`, hardlinks the finished files into
+`<downloads dir>/.droppedneedle-staging/<task>/` and hands over those links:
+the library and the torrent share one copy on disk ([TRaSH-style](https://trash-guides.info/File-and-Folder-Structure/)),
+and the torrent keeps seeding. The staging folder is cleared when the download
+is discarded. If the disk cannot hardlink (downloads and library on different
+filesystems), the files are copied and a warning is logged; `copy` always copies.
+
+Turn off **tag writing** in DroppedNeedle with `hardlink`: retagging a library
+file edits the shared data and breaks the torrent.
 
 ## How it works
 

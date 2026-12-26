@@ -13,9 +13,12 @@ from qBittorrent when the torrent completes.
 
 import asyncio
 import base64
+import errno
 import hashlib
 import json
+import os
 import re
+import shutil
 import unicodedata
 import uuid
 from pathlib import Path
@@ -43,6 +46,17 @@ _FAILED_UNKNOWN = {"error"}
 _QUEUED = {"queuedDL", "checkingResumeData", "allocating"}
 _MOVING = {"moving"}
 _BTIH = re.compile(r"xt=urn:btih:([^&]+)", re.IGNORECASE)
+
+# DroppedNeedle moves the files it is given into the library. Handing it the
+# torrent's own files would leave qBittorrent seeding nothing, so by default the
+# finished files are hardlinked into a per-task staging folder and those links
+# are handed over instead: the library ends up sharing the torrent's data.
+IMPORT_MODES = ("hardlink", "copy", "direct")
+DEFAULT_IMPORT_MODE = "hardlink"
+STAGING_DIR = ".droppedneedle-staging"
+STAGED_MARKER = ".staged"
+# Link errors that mean "this filesystem/disk pair cannot hardlink": copy instead.
+_NO_LINK = {errno.EXDEV, errno.EPERM, errno.EMLINK, errno.ENOTSUP, errno.EOPNOTSUPP}
 
 DEFAULT_PROWLARR_CATEGORIES = "3000"  # Newznab "Audio"
 MAX_RESULTS = 100
@@ -203,6 +217,10 @@ class QBittorrent:
 
     def is_configured(self) -> bool:
         return bool(self._base_url())
+
+    def _import_mode(self) -> str:
+        mode = self._setting("import_mode").lower()
+        return mode if mode in IMPORT_MODES else DEFAULT_IMPORT_MODE
 
     def _prowlarr_url(self) -> str:
         url = self._setting("prowlarr_url").rstrip("/")
@@ -655,18 +673,88 @@ class QBittorrent:
             for f in files
             if f.get("priority", 1) != 0
         ]
-        present = [str(p) for p in paths if p.is_file()]
+        present = [p for p in paths if p.is_file()]
         workspace = ""
         if len(files) > 1 and info.get("content_path"):
             workspace = str(self._local_path(info["content_path"]))
+        healthy = bool(present) or not paths
+        mode = self._import_mode()
+        if mode != "direct" and present:
+            source_root = self._local_path(save_path)
+            stage = self._staging_dir(handle, source_root)
+            try:
+                staged = self._stage(present, source_root, stage, copy=mode == "copy")
+            except OSError as exc:
+                raise DownloadFailure(f"could not stage finished files in {stage}: {exc}", fault="local") from exc
+            if workspace:
+                workspace = str(stage / Path(workspace).relative_to(source_root))
+            present = staged
         return DownloadMaterialization(
             state="completed",
             workspace_path=workspace,
-            file_paths=present,
-            mount_healthy=bool(present) or not paths,
+            file_paths=[str(p) for p in present],
+            mount_healthy=healthy,
         )
 
+    # -- staging --------------------------------------------------------
+
+    def _staging_root(self, source_root: Path | None = None) -> Path:
+        """Hidden folder beside the downloads, on the same filesystem as them."""
+        base = self._setting("downloads_dir")
+        return (Path(base) if base else (source_root or Path("."))) / STAGING_DIR
+
+    def _staging_dir(self, handle: TaskHandle, source_root: Path | None = None) -> Path:
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", handle.job_name or "") or "task"
+        return self._staging_root(source_root) / name
+
+    def _stage(self, files: list[Path], source_root: Path, stage: Path, *, copy: bool) -> list[Path]:
+        """Link (or copy) ``files`` into ``stage``, keeping their layout.
+
+        Idempotent across polls: once a stage is complete it is marked, and a
+        marked stage is never refilled, so files DroppedNeedle already moved
+        into the library are not linked a second time.
+        """
+        targets = []
+        for src in files:
+            try:
+                rel = src.relative_to(source_root)
+            except ValueError:
+                rel = Path(src.name)
+            targets.append((src, stage / rel))
+        if (stage / STAGED_MARKER).exists():
+            return [dst for _, dst in targets if dst.is_file()]
+        copied = 0
+        for src, dst in targets:
+            if dst.exists():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not copy:
+                try:
+                    os.link(src, dst)
+                    continue
+                except OSError as exc:
+                    if exc.errno not in _NO_LINK:
+                        raise
+            shutil.copy2(src, dst)
+            copied += 1
+        (stage / STAGED_MARKER).touch()
+        if copied and not copy:
+            self.ctx.logger.warning(
+                "hardlinks not possible for %d of %d file(s) in %s; copied them instead "
+                "(downloads and library must be on the same disk)",
+                copied, len(targets), stage,
+            )
+        return [dst for _, dst in targets]
+
+    def _clear_stage(self, handle: TaskHandle) -> None:
+        if not self._setting("downloads_dir"):
+            return  # stage sits beside the torrent's save path; nothing known to clear
+        stage = self._staging_dir(handle)
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+
     async def _delete(self, handle: TaskHandle, delete_files: bool) -> bool:
+        self._clear_stage(handle)
         info = await self._find(handle)
         if info is None:
             return False
@@ -683,6 +771,7 @@ class QBittorrent:
     async def discard_client_artifacts(self, handle: TaskHandle) -> bool:
         action = self._setting("discard_action").lower() or "remove"
         if action == "keep":
+            self._clear_stage(handle)
             return True
         return await self._delete(handle, delete_files=action == "remove_with_files")
 

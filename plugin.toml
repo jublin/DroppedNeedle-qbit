@@ -1,7 +1,7 @@
 [plugin]
 name = "qbittorrent"
 display_name = "Prowlarr + qBittorrent"
-version = "1.2.0"
+version = "1.3.0"
 api_version = 2
 entrypoint = "plugin:QBittorrent"
 capabilities = ["download_client", "indexer"]
@@ -73,6 +73,11 @@ help = "Where DroppedNeedle sees qBittorrent's completed downloads (the category
 key = "remote_path"
 label = "qBittorrent path (optional)"
 help = "The same folder as qBittorrent sees it, if the paths differ (e.g. /downloads when DroppedNeedle mounts it at /data/music-dl). Leave empty if both see the same path."
+
+[[settings]]
+key = "import_mode"
+label = "Import mode"
+help = "hardlink (default): finished files are hardlinked into a staging folder inside the downloads directory and DroppedNeedle moves the links, so the torrent keeps seeding and the library uses no extra space. Falls back to copying when the disk cannot hardlink. copy: always copy. direct: hand over the torrent's own files (DroppedNeedle moves them and seeding stops). With hardlink, turn off tag writing in DroppedNeedle, or retagging will change the seeding files."
 
 [[settings]]
 key = "discard_action"
