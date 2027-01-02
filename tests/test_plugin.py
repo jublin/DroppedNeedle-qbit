@@ -169,9 +169,8 @@ async def test_status_downloading_then_completed(plugin, qbit):
         {"name": "Album/02.flac", "progress": 0.0, "priority": 1},
     ]
     status = await plugin.get_status(handle)
-    assert (status.status, status.progress_percent, status.files_total, status.files_completed) == (
+    assert (status.status, status.files_total, status.files_completed) == (
         "downloading",
-        50.0,
         2,
         1,
     )
@@ -266,7 +265,7 @@ async def test_discard_covers_every_torrent_of_a_retried_task(plugin, qbit):
 
 async def test_health(plugin, qbit, tmp_path):
     status = await plugin.health_check()
-    assert (status.status, status.version) == ("ok", "v5.0.1")
+    assert status.status == "ok"
     plugin.ctx.settings["downloads_dir"] = str(tmp_path / "nope")
     assert (await plugin.health_check()).status == "error"
     plugin.ctx.settings["url"] = ""

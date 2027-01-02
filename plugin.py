@@ -27,7 +27,6 @@ from droppedneedle_plugin import (
     DownloadTaskStatus,
     EnqueueRequest,
     IndexerResult,
-    MountDiagnosis,
     PluginSearchResult,
     ServiceStatus,
     TaskHandle,
@@ -364,13 +363,12 @@ class QBittorrent:
             return ServiceStatus(
                 status="error",
                 message=f"downloads directory not found: {downloads}",
-                version=response.text.strip(),
             )
         if self._prowlarr_url():
             problem = await self._prowlarr_problem()
             if problem:
-                return ServiceStatus(status="error", message=problem, version=response.text.strip())
-        return ServiceStatus(status="ok", version=response.text.strip())
+                return ServiceStatus(status="error", message=problem)
+        return ServiceStatus(status="ok")
 
     async def _prowlarr_problem(self) -> str:
         """'' when Prowlarr answers with the configured API key, else why not."""
@@ -606,10 +604,9 @@ class QBittorrent:
         return handle
 
     async def get_status(self, handle: TaskHandle) -> DownloadTaskStatus:
-        task_id = (handle.job_name or "").removeprefix("droppedneedle-")
         info = await self._find(handle)
         if info is None:
-            return DownloadTaskStatus(task_id=task_id, status="failed", error="torrent no longer in qBittorrent")
+            return DownloadTaskStatus(status="failed", error="torrent no longer in qBittorrent")
         state = info.get("state", "")
         progress = float(info.get("progress", 0.0))
         size = int(info.get("size") or info.get("total_size") or 0)
@@ -633,13 +630,10 @@ class QBittorrent:
         else:
             status = "downloading"
         return DownloadTaskStatus(
-            task_id=task_id,
             status=status,
             files_total=len(wanted),
             files_completed=len(finished),
-            bytes_total=size,
             bytes_downloaded=int(info.get("downloaded") or size * progress),
-            progress_percent=round(progress * 100.0, 1),
             succeeded_filenames=finished if done else [],
             has_active_transfer=status == "downloading" and int(info.get("dlspeed") or 0) > 0,
         )
@@ -709,6 +703,3 @@ class QBittorrent:
 
     async def discard_client_artifacts(self, handle: TaskHandle) -> bool:
         return await self._discard(await self._find_all(handle))
-
-    async def diagnose_downloads_mount(self) -> MountDiagnosis:
-        return MountDiagnosis(supported=False)
